@@ -617,43 +617,70 @@ document.getElementById('photoInput').addEventListener('change', (e)=>{
 
 document.getElementById('saveBtn').addEventListener('click', async ()=>{
   if(items.length === 0) return;
+  await uploadAllItems(items);
+});
 
+function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+async function uploadOnce(item){
+  const { base64, mimeType } = await prepareUploadPayload(item.file);
+  const res = await fetch(API, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...apiHeaders() },
+    body: JSON.stringify({ date: item.date || localDateStr(), caption: item.caption.trim(), imageBase64: base64, mimeType })
+  });
+  if(!res.ok) throw new Error('upload failed: ' + res.status);
+}
+
+async function uploadWithRetry(item, attempts = 3){
+  for(let attempt = 1; attempt <= attempts; attempt++){
+    try{
+      await uploadOnce(item);
+      return true;
+    }catch(e){
+      if(attempt < attempts){
+        await sleep(1000 * attempt); // 1s, 2s backoff before retrying
+      }
+    }
+  }
+  return false;
+}
+
+async function uploadAllItems(list){
   const btn = document.getElementById('saveBtn');
   const progressNote = document.getElementById('progressNote');
   btn.disabled = true;
   progressNote.style.display = 'block';
 
-  let success = 0, failed = 0;
-  const total = items.length;
+  let success = 0;
+  const stillFailed = [];
+  const total = list.length;
 
   for(let i = 0; i < total; i++){
-    const item = items[i];
+    const item = list[i];
     btn.textContent = `Сохраняю ${i+1} из ${total}…`;
-    progressNote.textContent = `Сохранено: ${success}, ошибок: ${failed}`;
-    try{
-      const { base64, mimeType } = await prepareUploadPayload(item.file);
-      const res = await fetch(API, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...apiHeaders() },
-        body: JSON.stringify({ date: item.date || localDateStr(), caption: item.caption.trim(), imageBase64: base64, mimeType })
-      });
-      if(res.ok) success++; else failed++;
-    }catch(e){
-      failed++;
-    }
+    progressNote.textContent = `Сохранено: ${success}, ошибок: ${stillFailed.length}`;
+    const ok = await uploadWithRetry(item);
+    if(ok) success++; else stillFailed.push(item);
   }
 
-  progressNote.textContent = `Готово! Сохранено: ${success}, ошибок: ${failed}`;
+  if(stillFailed.length === 0){
+    progressNote.textContent = `Готово! Сохранено: ${success}.`;
+  }else{
+    progressNote.innerHTML = `Готово! Сохранено: ${success}, не удалось: ${stillFailed.length} (пробовал по 3 раза каждое). <span id="retryFailedBtn" style="text-decoration:underline; cursor:pointer; color:var(--wine);">Повторить только неудавшиеся</span>`;
+    document.getElementById('retryFailedBtn').addEventListener('click', ()=> uploadAllItems(stillFailed));
+  }
+
   btn.disabled = false;
   btn.textContent = 'Сохранить все';
 
-  items = [];
+  items = items.filter(it => stillFailed.includes(it));
   renderItemsList();
   await loadMemories();
-  if(failed === 0){
+  if(stillFailed.length === 0){
     document.querySelector('.tab-btn[data-tab="gallery"]').click();
   }
-});
+}
 
 // ---- gallery filters state ----
 let gallerySort = 'desc';
@@ -781,15 +808,20 @@ function openModal(id){
     <button class="modal-delete" id="deleteBtn">Удалить это воспоминание</button>
   `;
   document.getElementById('deleteBtn').addEventListener('click', async ()=>{
-    if(confirm('Удалить это воспоминание насовсем?')){
-      await fetch(API, {
-        method: 'DELETE',
-        headers: { 'content-type': 'application/json', ...apiHeaders() },
-        body: JSON.stringify({ id })
-      });
-      closeModal();
-      await loadMemories();
+    if(!confirm('Удалить это воспоминание насовсем?')) return;
+    const adminPin = prompt('Введи пароль администратора для удаления:');
+    if(adminPin === null) return;
+    const res = await fetch(API, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json', ...apiHeaders(), 'x-admin-pin': adminPin },
+      body: JSON.stringify({ id })
+    });
+    if(res.status === 403){
+      alert('Неверный пароль администратора. Воспоминание не удалено.');
+      return;
     }
+    closeModal();
+    await loadMemories();
   });
   document.getElementById('modalBg').classList.add('open');
 }
