@@ -1,8 +1,13 @@
 import { getStore } from "@netlify/blobs";
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const SITE_PIN = process.env.SITE_PIN;
 const OWNER_CHAT_ID = process.env.OWNER_CHAT_ID;
+
+const PAGE_W = 595.28;
+const PAGE_H = 841.89;
+const CHUNK_SIZE = 80; // photos per PDF file, keeps each file well under Telegram's 50MB limit
 
 const HELP_TEXT = [
   "Привет! Я сохраняю фото и видео в альбом «Воспоминания» 🕊",
@@ -16,9 +21,7 @@ const HELP_TEXT = [
   "  — сохранится именно эта дата, а остальной текст станет подписью.",
   "",
   "Команды:",
-  "/help — показать эту инструкцию ещё раз",
-  "/count — сколько всего воспоминаний в альбоме",
-  "/last — прислать последние 5 добавленных"
+  "/help — показать эту инструкцию ещё раз"
 ].join("\n");
 
 function store() {
@@ -33,11 +36,13 @@ async function sendMessage(chatId, text) {
   });
 }
 
-async function sendMediaGroup(chatId, items) {
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMediaGroup`, {
+async function sendPdfDocument(chatId, bytes, filename) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("document", new Blob([bytes], { type: "application/pdf" }), filename);
+  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendDocument`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, media: items })
+    body: form
   });
 }
 
@@ -62,17 +67,97 @@ async function getAllMeta() {
       return raw ? JSON.parse(raw) : null;
     })
   );
-  return items.filter(Boolean).sort((a, b) => a.id.localeCompare(b.id));
+  let meta = items.filter(Boolean);
+
+  // Merge in anything still sitting in the old single-file list from
+  // before the per-item storage fix, same as the site's memories.js does.
+  const oldRaw = await s.get("meta.json");
+  if (oldRaw) {
+    const old = JSON.parse(oldRaw);
+    const knownIds = new Set(meta.map((m) => m.id));
+    for (const record of old) {
+      if (!knownIds.has(record.id)) {
+        meta.push(record);
+        knownIds.add(record.id);
+      }
+    }
+  }
+
+  return meta.sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function mediaUrl(origin, id) {
-  return `${origin}/api/image?id=${id}${SITE_PIN ? `&pin=${SITE_PIN}` : ""}`;
+async function buildPdfChunk(chunkItems) {
+  const s = store();
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+
+  for (const m of chunkItems) {
+    let bytes;
+    try {
+      bytes = await s.get(`img:${m.id}`, { type: "arrayBuffer" });
+    } catch (e) {
+      continue;
+    }
+    if (!bytes) continue;
+
+    let image;
+    try {
+      image = await doc.embedJpg(bytes);
+    } catch (e) {
+      try {
+        image = await doc.embedPng(bytes);
+      } catch (e2) {
+        continue;
+      }
+    }
+
+    const page = doc.addPage([PAGE_W, PAGE_H]);
+    const maxW = PAGE_W - 90;
+    const maxH = PAGE_H - 140;
+    const scale = Math.min(maxW / image.width, maxH / image.height, 1);
+    const w = image.width * scale;
+    const h = image.height * scale;
+    page.drawImage(image, { x: (PAGE_W - w) / 2, y: PAGE_H - 70 - h, width: w, height: h });
+    page.drawText(m.date, { x: 45, y: 40, size: 12, font, color: rgb(0.36, 0.18, 0.23) });
+  }
+
+  return doc.save();
+}
+
+async function sendBackupAsPdf(chatId) {
+  const all = await getAllMeta();
+  const photos = all.filter((m) => m.type !== "video");
+  const videoCount = all.length - photos.length;
+
+  if (all.length === 0) {
+    await sendMessage(chatId, "Пока нечего архивировать.");
+    return;
+  }
+
+  await sendMessage(
+    chatId,
+    `Готовлю бэкап: ${photos.length} фото${videoCount ? `, ${videoCount} видео (в PDF не входят — они остаются на сайте)` : ""}. Это может занять пару минут...`
+  );
+
+  const chunks = [];
+  for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
+    chunks.push(photos.slice(i, i + CHUNK_SIZE));
+  }
+
+  for (let i = 0; i < chunks.length; i++) {
+    const bytes = await buildPdfChunk(chunks[i]);
+    const filename = chunks.length > 1
+      ? `vospominaniya_chast_${i + 1}_iz_${chunks.length}.pdf`
+      : `vospominaniya.pdf`;
+    await sendPdfDocument(chatId, bytes, filename);
+  }
+
+  await sendMessage(chatId, "Бэкап отправлен ✅");
 }
 
 export default async (req) => {
   if (req.method !== "POST") return new Response("OK");
 
-  const origin = new URL(req.url).origin;
   const update = await req.json();
   const msg = update.message;
   if (!msg) return new Response("OK");
@@ -97,40 +182,11 @@ export default async (req) => {
 
     if (lower === "/start" || lower === "/help") {
       await sendMessage(chatId, HELP_TEXT);
-    } else if (lower === "/count") {
-      const all = await getAllMeta();
-      await sendMessage(chatId, `Всего в альбоме: ${all.length}`);
-    } else if (lower === "/last") {
-      const all = await getAllMeta();
-      const last = all.slice(-5).reverse();
-      if (last.length === 0) {
-        await sendMessage(chatId, "Пока в альбоме пусто.");
-      } else {
-        const items = last.map((m) => ({
-          type: m.type === "video" ? "video" : "photo",
-          media: mediaUrl(origin, m.id),
-          caption: `${m.date}${m.caption ? " — " + m.caption : ""}`
-        }));
-        await sendMediaGroup(chatId, items);
-      }
     } else if (lower === "/backup") {
       if (!OWNER_CHAT_ID || String(chatId) !== String(OWNER_CHAT_ID)) {
         await sendMessage(chatId, "Эта команда доступна только хозяину альбома.");
       } else {
-        const all = await getAllMeta();
-        if (all.length === 0) {
-          await sendMessage(chatId, "Пока нечего архивировать.");
-        } else {
-          await sendMessage(chatId, `Начинаю отправку бэкапа: ${all.length} файлов...`);
-          for (let i = 0; i < all.length; i += 10) {
-            const chunk = all.slice(i, i + 10).map((m) => ({
-              type: m.type === "video" ? "video" : "photo",
-              media: mediaUrl(origin, m.id)
-            }));
-            await sendMediaGroup(OWNER_CHAT_ID, chunk);
-          }
-          await sendMessage(chatId, "Бэкап отправлен полностью ✅");
-        }
+        await sendBackupAsPdf(chatId);
       }
     } else {
       await sendMessage(chatId, "Пришли мне фото или видео, чтобы сохранить в альбом. /help покажет список команд.");
