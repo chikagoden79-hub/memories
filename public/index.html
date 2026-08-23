@@ -300,6 +300,19 @@
   </div>
 </div>
 
+<div id="adminGate" class="pin-gate" style="display:none;">
+  <div class="pin-gate-card">
+    <h1 style="font-family:'Playfair Display', serif; color:var(--wine-dark); margin:0 0 6px;">Пароль администратора</h1>
+    <p style="color:var(--ink-soft); margin:0 0 20px;">Нужен, чтобы добавлять и удалять воспоминания</p>
+    <form id="adminForm">
+      <input type="text" id="adminInput" placeholder="Пароль" autocomplete="off" style="letter-spacing:normal; font-size:1.1rem;">
+      <button type="submit" class="submit-btn" style="margin-top:14px;">Подтвердить</button>
+      <p id="adminError" style="display:none; color:var(--wine); font-size:0.85rem; margin-top:12px;">Неверный пароль, попробуй ещё раз.</p>
+      <button type="button" id="adminCancel" style="margin-top:12px; background:none; border:none; color:var(--ink-soft); text-decoration:underline; cursor:pointer; font-size:0.85rem;">Отмена</button>
+    </form>
+  </div>
+</div>
+
 <div id="appRoot" style="display:none;">
 
 <header>
@@ -438,15 +451,72 @@ document.getElementById('pinForm').addEventListener('submit', async (e)=>{
   }
 });
 
+// ---- admin PIN (required to add or delete) ----
+let adminPin = localStorage.getItem('adminPin') || '';
+let adminPendingAction = null;
+
+async function verifyAdminPin(pin){
+  try{
+    const res = await fetch(API, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json', ...apiHeaders(), 'x-admin-pin': pin },
+      body: JSON.stringify({ id: '__verify__' })
+    });
+    return res.status !== 403;
+  }catch(e){
+    return false;
+  }
+}
+
+function requireAdmin(action){
+  if(adminPin){
+    action();
+    return;
+  }
+  adminPendingAction = action;
+  document.getElementById('adminInput').value = '';
+  document.getElementById('adminError').style.display = 'none';
+  document.getElementById('adminGate').style.display = 'flex';
+}
+
+document.getElementById('adminForm').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  const val = document.getElementById('adminInput').value.trim();
+  const errEl = document.getElementById('adminError');
+  errEl.style.display = 'none';
+  const ok = await verifyAdminPin(val);
+  if(ok){
+    adminPin = val;
+    localStorage.setItem('adminPin', val);
+    document.getElementById('adminGate').style.display = 'none';
+    if(adminPendingAction) adminPendingAction();
+    adminPendingAction = null;
+  }else{
+    errEl.style.display = 'block';
+  }
+});
+document.getElementById('adminCancel').addEventListener('click', ()=>{
+  document.getElementById('adminGate').style.display = 'none';
+  adminPendingAction = null;
+});
+
 // ---- tabs ----
+function activateTab(btn){
+  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(s=>s.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById(btn.dataset.tab).classList.add('active');
+  if(btn.dataset.tab === 'random') showRandom();
+  if(btn.dataset.tab === 'stats') renderStats();
+}
+
 document.querySelectorAll('.tab-btn').forEach(btn=>{
   btn.addEventListener('click', ()=>{
-    document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
-    document.querySelectorAll('.tab').forEach(s=>s.classList.remove('active'));
-    btn.classList.add('active');
-    document.getElementById(btn.dataset.tab).classList.add('active');
-    if(btn.dataset.tab === 'random') showRandom();
-    if(btn.dataset.tab === 'stats') renderStats();
+    if(btn.dataset.tab === 'add'){
+      requireAdmin(()=> activateTab(btn));
+      return;
+    }
+    activateTab(btn);
   });
 });
 
@@ -626,7 +696,7 @@ async function uploadOnce(item){
   const { base64, mimeType } = await prepareUploadPayload(item.file);
   const res = await fetch(API, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...apiHeaders() },
+    headers: { 'content-type': 'application/json', ...apiHeaders(), 'x-admin-pin': adminPin },
     body: JSON.stringify({ date: item.date || localDateStr(), caption: item.caption.trim(), imageBase64: base64, mimeType })
   });
   if(!res.ok) throw new Error('upload failed: ' + res.status);
@@ -807,21 +877,24 @@ function openModal(id){
     <div class="caption">${escapeHtml(m.caption || '')}</div>
     <button class="modal-delete" id="deleteBtn">Удалить это воспоминание</button>
   `;
-  document.getElementById('deleteBtn').addEventListener('click', async ()=>{
+  document.getElementById('deleteBtn').addEventListener('click', ()=>{
     if(!confirm('Удалить это воспоминание насовсем?')) return;
-    const adminPin = prompt('Введи пароль администратора для удаления:');
-    if(adminPin === null) return;
-    const res = await fetch(API, {
-      method: 'DELETE',
-      headers: { 'content-type': 'application/json', ...apiHeaders(), 'x-admin-pin': adminPin },
-      body: JSON.stringify({ id })
+    requireAdmin(async ()=>{
+      const res = await fetch(API, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json', ...apiHeaders(), 'x-admin-pin': adminPin },
+        body: JSON.stringify({ id })
+      });
+      if(res.status === 403){
+        // stored admin pin is no longer valid — clear it and ask again
+        localStorage.removeItem('adminPin');
+        adminPin = '';
+        alert('Пароль администратора неверен (возможно, он был изменён). Попробуй удалить ещё раз и введи пароль заново.');
+        return;
+      }
+      closeModal();
+      await loadMemories();
     });
-    if(res.status === 403){
-      alert('Неверный пароль администратора. Воспоминание не удалено.');
-      return;
-    }
-    closeModal();
-    await loadMemories();
   });
   document.getElementById('modalBg').classList.add('open');
 }
