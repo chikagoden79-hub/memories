@@ -73,9 +73,29 @@ export default async (req) => {
   }
 
   if (req.method === "DELETE") {
+    const expectedAdmin = process.env.ADMIN_PIN;
+    if (expectedAdmin) {
+      const providedAdmin = req.headers.get("x-admin-pin");
+      if (providedAdmin !== expectedAdmin) {
+        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+      }
+    }
+
     const { id } = await req.json();
     await s.delete(`img:${id}`);
     await s.delete(`meta:${id}`);
+
+    // Also purge from the legacy combined list — some older records only
+    // ever existed there, which is why they couldn't be deleted before.
+    const oldRaw = await s.get("meta.json");
+    if (oldRaw) {
+      const old = JSON.parse(oldRaw);
+      const filtered = old.filter((r) => r.id !== id);
+      if (filtered.length !== old.length) {
+        await s.set("meta.json", JSON.stringify(filtered));
+      }
+    }
+
     return new Response(JSON.stringify({ ok: true }), {
       headers: { "content-type": "application/json" }
     });
