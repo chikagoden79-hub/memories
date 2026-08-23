@@ -10,6 +10,13 @@ function checkPin(req) {
   return provided === expected;
 }
 
+function checkAdminPin(req) {
+  const expected = process.env.ADMIN_PIN;
+  if (!expected) return true; // no admin PIN configured — leave open
+  const provided = req.headers.get("x-admin-pin");
+  return provided === expected;
+}
+
 export default async (req) => {
   if (!checkPin(req)) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
@@ -47,6 +54,10 @@ export default async (req) => {
   }
 
   if (req.method === "POST") {
+    if (!checkAdminPin(req)) {
+      return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+    }
+
     const body = await req.json();
     const { date, caption, imageBase64, mimeType } = body;
     if (!imageBase64) {
@@ -73,12 +84,8 @@ export default async (req) => {
   }
 
   if (req.method === "DELETE") {
-    const expectedAdmin = process.env.ADMIN_PIN;
-    if (expectedAdmin) {
-      const providedAdmin = req.headers.get("x-admin-pin");
-      if (providedAdmin !== expectedAdmin) {
-        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
-      }
+    if (!checkAdminPin(req)) {
+      return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
     }
 
     const { id } = await req.json();
