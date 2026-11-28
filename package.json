@@ -1,9 +1,0 @@
-{
-  "name": "memories-site",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@netlify/blobs": "^7.3.0",
-    "pdf-lib": "^1.17.1"
-  }
-}
